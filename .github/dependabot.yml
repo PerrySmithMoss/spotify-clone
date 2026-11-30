@@ -5,6 +5,10 @@ updates:
     schedule:
       interval: weekly
     groups:
+      type-patches:
+        dependency-type: development
+        patterns: ["@types/node", "@types/react", "@types/react-dom", "@types/spotify-web-api-node"]
+        update-types: ["patch"]
       dependencies:
         patterns: ["*"]
   - package-ecosystem: github-actions

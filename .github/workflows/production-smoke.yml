@@ -1,0 +1,44 @@
+name: Production smoke
+on:
+  deployment_status:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  deployments: read
+
+jobs:
+  smoke:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.deployment_status.state == 'success' &&
+       github.event.deployment.environment == 'Production' &&
+       github.event.deployment_status.creator.login == 'vercel[bot]')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/heads/main
+          persist-credentials: false
+      - name: Select latest successful Vercel production deployment
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_DEPLOYMENT: ${{ github.event.deployment.id }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          rows=$(gh api "repos/$GITHUB_REPOSITORY/deployments?environment=Production&per_page=30")
+          while read -r id sha; do
+            status=$(gh api "repos/$GITHUB_REPOSITORY/deployments/$id/statuses?per_page=1")
+            url=$(jq -r '.[0] | select(.state == "success" and .creator.login == "vercel[bot]") | .environment_url // empty' <<< "$status")
+            if [[ -z "$url" ]]; then continue; fi
+            if [[ -n "$EVENT_DEPLOYMENT" && "$EVENT_DEPLOYMENT" != "$id" ]]; then
+              echo "Deployment superseded before verification. Latest deployment ID: $id" >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            python3 scripts/production_smoke.py "$url" "$sha" | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          done < <(jq -r '.[] | [.id, .sha] | @tsv' <<< "$rows")
+          echo "::error::No successful Vercel production deployment found"
+          exit 1
