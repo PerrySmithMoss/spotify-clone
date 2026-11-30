@@ -3,16 +3,10 @@ import { setTimeout as delay } from "node:timers/promises";
 
 const publicOrigin = "https://spotify-clone-perrysmithmoss.vercel.app";
 
-function get(origin: string, path: string) {
-  return fetch(new URL(path, origin), {
-    redirect: "manual",
-    cache: "no-store",
-    signal: AbortSignal.timeout(12_000),
-  });
-}
+type Probe = (origin: string, path: string, init?: RequestInit) => Promise<Response>;
 
-async function loginBuild(origin: string, revision: string) {
-  const response = await get(origin, "/auth/login");
+async function loginBuild(probe: Probe, origin: string, revision: string) {
+  const response = await probe(origin, "/auth/login");
   assert.equal(response.status, 200, "Login did not return HTTP 200");
   assert.equal(response.headers.get("x-app-revision"), revision, "Login serves a different Git revision");
   const html = await response.text();
@@ -26,8 +20,9 @@ async function loginBuild(origin: string, revision: string) {
 }
 
 const callbackPath = "/api/auth/callback/spotify";
+const signInPath = "/api/auth/signin/spotify";
 
-function assertCallbackCookie(headers: Headers, name: string, origin: string) {
+function cookieForRequest(headers: Headers, name: string, origin: string, requestPath: string) {
   const cookies = headers.getSetCookie().filter(line => line.startsWith(name + "="));
   assert.ok(cookies.length === 1, `Missing or ambiguous OAuth cookie ${name}`);
   const [pair, ...parts] = cookies[0].split(";").map(part => part.trim());
@@ -39,39 +34,42 @@ function assertCallbackCookie(headers: Headers, name: string, origin: string) {
   }
   assert.ok(attributes.has("secure") && attributes.has("httponly"), `OAuth cookie ${name} must be Secure and HttpOnly`);
   const sameSite = attributes.get("samesite")?.toLowerCase() ?? "lax";
-  assert.ok(sameSite === "lax" || sameSite === "none", `OAuth cookie ${name} excludes the cross-site callback`);
+  assert.ok(sameSite === "lax" || sameSite === "none" || (sameSite === "strict" && requestPath === signInPath),
+    `OAuth cookie ${name} excludes the cross-site callback`);
   // Each allowed Vercel host is a separate site. A parent vercel.app cookie is rejected by browsers.
   const cookieDomain = attributes.get("domain");
+  const path = attributes.get("path");
+  if (name.startsWith("__Host-")) {
+    assert.ok(cookieDomain === undefined && path === "/", `Invalid __Host- scope for ${name}`);
+  }
   if (cookieDomain !== undefined) {
     const domain = cookieDomain.replace(/^\./, "").toLowerCase();
     assert.equal(domain, new URL(origin).hostname, `Invalid OAuth cookie domain for ${name}`);
   }
   // Without Path, the sign-in request defaults to /api/auth/signin, outside the callback path.
-  const path = attributes.get("path");
-  assert.ok(path?.startsWith("/") && (callbackPath === path ||
-    callbackPath.startsWith(path.endsWith("/") ? path : path + "/")), `OAuth cookie ${name} excludes the callback path`);
+  assert.ok(path?.startsWith("/") && (requestPath === path ||
+    requestPath.startsWith(path.endsWith("/") ? path : path + "/")), `OAuth cookie ${name} excludes the request path`);
   const maxAge = attributes.get("max-age");
   const expires = attributes.get("expires");
   assert.ok(maxAge !== undefined ? /^\d+$/.test(maxAge) && Number(maxAge) > 0 :
     expires === undefined || Date.parse(expires) > Date.now(), `Expired OAuth cookie ${name}`);
+  return pair;
 }
 
-async function checkSpotifySignIn(origin: string, callbackOrigin: string) {
-  const csrf = await get(origin, "/api/auth/csrf");
+async function checkSpotifySignIn(probe: Probe, origin: string, callbackOrigin: string) {
+  const csrf = await probe(origin, "/api/auth/csrf");
   assert.equal(csrf.status, 200);
   const { csrfToken } = await csrf.json();
   assert.ok(typeof csrfToken === "string" && csrfToken.length > 0, "Missing sign-in token");
-  const cookie = csrf.headers.getSetCookie().map(value => value.split(";")[0]).join("; ");
-  const start = await fetch(new URL("/api/auth/signin/spotify", origin), {
+  const cookie = cookieForRequest(csrf.headers, "__Host-next-auth.csrf-token", origin, signInPath);
+  const start = await probe(origin, signInPath, {
     method: "POST",
     headers: { cookie },
     body: new URLSearchParams({ csrfToken, callbackUrl: "/", json: "true" }),
-    redirect: "manual",
-    signal: AbortSignal.timeout(12_000),
   });
   assert.equal(start.status, 200, "Spotify sign-in did not start");
   for (const name of ["__Secure-next-auth.state", "__Secure-next-auth.pkce.code_verifier"]) {
-    assertCallbackCookie(start.headers, name, origin);
+    cookieForRequest(start.headers, name, origin, callbackPath);
   }
   const { url } = await start.json();
   const auth = new URL(url);
@@ -83,8 +81,8 @@ async function checkSpotifySignIn(origin: string, callbackOrigin: string) {
   assert.ok(!auth.searchParams.has("client_secret"), "Client secret in authorization URL");
 }
 
-async function checkAnonymousJourney(origin: string, callbackOrigin: string) {
-  const search = await get(origin, "/search");
+async function checkAnonymousJourney(probe: Probe, origin: string, callbackOrigin: string) {
+  const search = await probe(origin, "/search");
   assert.ok([302, 307].includes(search.status), "Anonymous search did not redirect");
   const location = search.headers.get("location");
   assert.ok(location, "Missing login redirect");
@@ -93,26 +91,34 @@ async function checkAnonymousJourney(origin: string, callbackOrigin: string) {
   assert.equal(login.pathname, "/auth/login");
   assert.equal(login.searchParams.get("callbackUrl"), "/search");
 
-  const session = await get(origin, "/api/auth/session");
+  const session = await probe(origin, "/api/auth/session");
   assert.equal(session.status, 200);
   assert.deepEqual(await session.json(), {}, "Unexpected anonymous session");
 
-  const providers = await get(origin, "/api/auth/providers");
+  const providers = await probe(origin, "/api/auth/providers");
   assert.equal(providers.status, 200);
   assert.equal((await providers.json()).spotify?.id, "spotify", "Spotify provider unavailable");
-  await checkSpotifySignIn(origin, callbackOrigin);
+  await checkSpotifySignIn(probe, origin, callbackOrigin);
 }
 
 export async function verifyDeployment(deployment: string, revision: string, deploymentOnly = false) {
   assert.match(deployment ?? "", /^https:\/\/spotify-clone-ycbq-[a-z0-9]+-perrysmithmoss-projects\.vercel\.app$/, "Unexpected Vercel deployment URL");
   assert.match(revision ?? "", /^[a-f0-9]{40}$/, "Expected a full Git commit SHA");
-  const build = await loginBuild(deployment, revision);
+  const expectedHost = new URL(deployment).hostname;
+  const probe: Probe = async (origin, path, init) => {
+    const response = await fetch(new URL(path, origin), {
+      ...init, redirect: "manual", cache: "no-store", signal: AbortSignal.timeout(12_000),
+    });
+    assert.equal(response.headers.get("x-app-deployment"), expectedHost, `Unexpected deployment serving ${origin}${path}`);
+    return response;
+  };
+  const build = await loginBuild(probe, deployment, revision);
   const origin = deploymentOnly ? deployment : publicOrigin;
-  await checkAnonymousJourney(deployment, origin);
+  await checkAnonymousJourney(probe, deployment, origin);
   if (!deploymentOnly) {
-    assert.equal(await loginBuild(publicOrigin, revision), build, "Public alias serves a different build");
-    await checkAnonymousJourney(publicOrigin, publicOrigin);
-    assert.equal(await loginBuild(publicOrigin, revision), build, "Public alias changed during the smoke test");
+    assert.equal(await loginBuild(probe, publicOrigin, revision), build, "Public alias serves a different build");
+    await checkAnonymousJourney(probe, publicOrigin, publicOrigin);
+    assert.equal(await loginBuild(probe, publicOrigin, revision), build, "Public alias changed during the smoke test");
   }
   return { revision, build, origin, deploymentUrl: deployment, result: "passed" };
 }

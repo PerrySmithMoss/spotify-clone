@@ -48,6 +48,6 @@ GitHub Actions runs these checks and CodeQL's security and quality queries. Depe
 
 ## Production verification
 
-After Vercel deploys, GitHub Actions runs `scripts/production-smoke.ts` against the deployment URL and public site. It matches the Git revision and Next.js build ID, exercises the anonymous sign-in journey on both hosts, checks the OAuth callback cookies, and verifies the public build again at the end. The result is recorded under `maintenance/production-smoke/<deployment-id>/<deployment-status-id>`. A Vercel redeploy can reuse the GitHub deployment ID. Its new status ID identifies the new build. A preview or skipped job does not verify a production release.
+After Vercel deploys, GitHub Actions runs `scripts/production-smoke.ts` against the deployment URL and public site. It checks the Git revision and Next.js build ID and verifies which deployment served every response in the anonymous sign-in journey. It checks that a browser can send the CSRF cookie when starting sign-in and the state and PKCE cookies on Spotify’s callback. The result is recorded under `maintenance/production-smoke/<deployment-id>/<deployment-status-id>`. A Vercel redeploy can reuse the GitHub deployment ID. Its new status ID identifies the new build. Production verification completes when the hosted smoke passes against the public site.
 
 The maintenance job on the Mac waits for verified production and passing PR checks before automatically merging the next eligible type-only dependency patch.

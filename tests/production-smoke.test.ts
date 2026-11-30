@@ -9,18 +9,18 @@ const state = "__Secure-next-auth.state";
 const verifier = "__Secure-next-auth.pkce.code_verifier";
 
 const attributes = "Path=/; HttpOnly; Secure; SameSite=Lax";
+const csrfPair = "__Host-next-auth.csrf-token=fixture";
+const csrfCookie = csrfPair + "; " + attributes;
 const stateCookie = state + "=a; " + attributes;
 const verifierCookie = verifier + "=b; " + attributes;
 
-function fixture(t: TestContext, options: { switchAlias?: boolean; cookies?: string[]; preview?: boolean } = {}) {
+function fixture(t: TestContext, options: {
+  switchAlias?: boolean; otherDeploymentOn?: string; csrf?: string; cookies?: string[]; preview?: boolean;
+} = {}) {
   const calls: string[] = [];
   let publicLogins = 0;
   const callbackOrigin = options.preview ? deployment : publicOrigin;
-  t.mock.method(globalThis, "fetch", async (input: URL, init?: RequestInit) => {
-    const { origin, pathname } = input;
-    calls.push(origin + pathname);
-    assert.ok(origin === deployment || origin === publicOrigin);
-    assert.equal(init?.redirect, "manual");
+  function responseFor({ pathname, origin }: URL, init?: RequestInit) {
     switch (pathname) {
       case "/auth/login": {
         if (origin === publicOrigin) publicLogins++;
@@ -34,8 +34,9 @@ function fixture(t: TestContext, options: { switchAlias?: boolean; cookies?: str
       case "/api/auth/providers":
         return Response.json({ spotify: { id: "spotify" } });
       case "/api/auth/csrf":
-        return Response.json({ csrfToken: "csrf" }, { headers: { "set-cookie": "csrf=fixture; Secure; Path=/" } });
+        return Response.json({ csrfToken: "csrf" }, { headers: { "set-cookie": options.csrf ?? csrfCookie } });
       case "/api/auth/signin/spotify": {
+        assert.equal(new Headers(init?.headers).get("cookie"), csrfPair);
         const query = new URLSearchParams({ redirect_uri: callbackOrigin + "/api/auth/callback/spotify", code_challenge_method: "S256", code_challenge: "challenge", state: "state", client_id: "fixture" });
         const response = Response.json({ url: "https://accounts.spotify.com/authorize?" + query });
         for (const cookie of options.cookies ?? [stateCookie, verifierCookie]) {
@@ -46,6 +47,15 @@ function fixture(t: TestContext, options: { switchAlias?: boolean; cookies?: str
       default:
         throw new Error("Unexpected probe: " + pathname);
     }
+  }
+  t.mock.method(globalThis, "fetch", async (input: URL, init?: RequestInit) => {
+    calls.push(input.href);
+    assert.ok(input.origin === deployment || input.origin === publicOrigin);
+    assert.equal(init?.redirect, "manual");
+    const response = responseFor(input, init);
+    const otherBuild = input.origin === publicOrigin && input.pathname === options.otherDeploymentOn;
+    response.headers.set("X-App-Deployment", otherBuild ? "other-build.vercel.app" : new URL(deployment).hostname);
+    return response;
   });
   return calls;
 }
@@ -67,6 +77,23 @@ test("rejects an alias switch to a different build of the same commit", async t 
   await assert.rejects(verifyDeployment(deployment, revision), /Public alias changed/);
 });
 
+test("rejects a different deployment serving only a single public API response", async t => {
+  fixture(t, { otherDeploymentOn: "/api/auth/session" });
+  await assert.rejects(verifyDeployment(deployment, revision), /Unexpected deployment serving .*\/api\/auth\/session/);
+});
+
+for (const [description, cookie] of [
+  ["scoped to the CSRF endpoint", csrfCookie.replace("Path=/", "Path=/api/auth/csrf")],
+  ["set with a Domain attribute", csrfCookie + "; Domain=" + new URL(deployment).hostname],
+  ["deleted", csrfCookie + "; Max-Age=0"],
+]) {
+  test(`rejects a CSRF cookie ${description} before posting sign-in`, async t => {
+    const calls = fixture(t, { csrf: cookie });
+    await assert.rejects(verifyDeployment(deployment, revision), /Invalid __Host- scope|Expired OAuth cookie/);
+    assert.ok(!calls.some(url => url.endsWith("/api/auth/signin/spotify")));
+  });
+}
+
 for (const missing of [state, verifier]) {
   test(`rejects a sign-in handoff missing ${missing}`, async t => {
     fixture(t, { cookies: [missing === state ? verifierCookie : stateCookie] });
@@ -80,8 +107,8 @@ test("rejects a deleted verifier cookie", async t => {
 });
 
 for (const [description, cookie, error] of [
-  ["wrong path", verifierCookie.replace("Path=/", "Path=/api/auth/signin"), /callback path/],
-  ["missing path", verifierCookie.replace("Path=/; ", ""), /callback path/],
+  ["wrong path", verifierCookie.replace("Path=/", "Path=/api/auth/signin"), /request path/],
+  ["missing path", verifierCookie.replace("Path=/; ", ""), /request path/],
   ["wrong domain", verifierCookie + "; Domain=vercel.app", /cookie domain/],
   ["strict same-site", verifierCookie.replace("SameSite=Lax", "SameSite=Strict"), /cross-site callback/],
   ["missing HttpOnly", verifierCookie.replace("HttpOnly; ", ""), /Secure and HttpOnly/],
