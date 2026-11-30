@@ -12,7 +12,14 @@ const nextConfig = {
     ].map((hostname) => ({ protocol: "https", hostname, pathname: "/**" })),
   },
   async headers() {
+    const revision = process.env.VERCEL_GIT_COMMIT_SHA;
+    if (process.env.VERCEL_ENV === "production" && !/^[a-f0-9]{40}$/.test(revision ?? "")) {
+      throw new Error("Missing production Git revision");
+    }
     return [
+      ...(revision && /^[a-f0-9]{40}$/.test(revision)
+        ? [{ source: "/auth/login", headers: [{ key: "X-App-Revision", value: revision }] }]
+        : []),
       {
         source: "/:path*",
         headers: [

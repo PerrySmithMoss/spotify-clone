@@ -1,0 +1,67 @@
+import assert from "node:assert/strict";
+import { setTimeout as delay } from "node:timers/promises";
+
+const publicOrigin = "https://spotify-clone-perrysmithmoss.vercel.app";
+const [deployment, revision, mode] = process.argv.slice(2);
+assert.match(deployment ?? "", /^https:\/\/spotify-clone-ycbq-[a-z0-9]+-perrysmithmoss-projects\.vercel\.app$/, "Unexpected Vercel deployment URL");
+assert.match(revision ?? "", /^[a-f0-9]{40}$/, "Expected a full Git commit SHA");
+assert.ok(mode === undefined || mode === "--deployment-only", "Unknown smoke mode");
+
+function get(origin: string, path: string) {
+  return fetch(new URL(path, origin), {
+    redirect: "manual",
+    cache: "no-store",
+    signal: AbortSignal.timeout(12_000),
+  });
+}
+
+async function loginBuild(origin: string) {
+  const response = await get(origin, "/auth/login");
+  assert.equal(response.status, 200, "Login did not return HTTP 200");
+  assert.equal(response.headers.get("x-app-revision"), revision, "Login serves a different Git revision");
+  const html = await response.text();
+  const buttons = html.match(/<button\b[^>]*>[\s\S]*?<\/button>/gi) ?? [];
+  assert.ok(buttons.some(button => button.replace(/<[^>]*>/g, "").trim() === "Continue with Spotify"), "Login button missing");
+  const data = html.match(/<script\b[^>]*\bid="__NEXT_DATA__"[^>]*>([\s\S]*?)<\/script>/);
+  assert.ok(data, "Next.js page data missing");
+  const { buildId } = JSON.parse(data[1]) as { buildId?: string };
+  assert.ok(typeof buildId === "string" && buildId.length > 0, "Next.js build ID missing");
+  return buildId;
+}
+
+async function smoke() {
+  const build = await loginBuild(deployment);
+  const origin = mode === "--deployment-only" ? deployment : publicOrigin;
+  if (origin !== deployment) {
+    assert.equal(await loginBuild(origin), build, "Public alias serves a different build");
+  }
+
+  const search = await get(origin, "/search");
+  assert.ok([302, 307].includes(search.status), "Anonymous search did not redirect");
+  const location = search.headers.get("location");
+  assert.ok(location, "Missing login redirect");
+  const login = new URL(location, origin);
+  assert.equal(login.origin, origin, "Login redirect left the application");
+  assert.equal(login.pathname, "/auth/login");
+  assert.equal(login.searchParams.get("callbackUrl"), "/search");
+
+  const session = await get(origin, "/api/auth/session");
+  assert.equal(session.status, 200);
+  assert.deepEqual(await session.json(), {}, "Unexpected anonymous session");
+
+  const providers = await get(origin, "/api/auth/providers");
+  assert.equal(providers.status, 200);
+  assert.equal((await providers.json()).spotify?.id, "spotify", "Spotify provider unavailable");
+  console.log(JSON.stringify({ revision, build, origin, result: "passed" }));
+}
+
+for (let attempt = 1; ; attempt++) {
+  try {
+    await smoke();
+    break;
+  } catch (error) {
+    if (attempt === 4) throw error;
+    console.warn(`Smoke attempt ${attempt} failed: ${error instanceof Error ? error.message : "unknown error"}`);
+    await delay(12_000);
+  }
+}
