@@ -29,6 +29,30 @@ async function loginBuild(origin: string) {
   return buildId;
 }
 
+async function checkSpotifySignIn(origin: string) {
+  const csrf = await get(origin, "/api/auth/csrf");
+  assert.equal(csrf.status, 200);
+  const { csrfToken } = await csrf.json();
+  assert.ok(typeof csrfToken === "string" && csrfToken.length > 0, "Missing sign-in token");
+  const cookie = csrf.headers.getSetCookie().map(value => value.split(";")[0]).join("; ");
+  const start = await fetch(new URL("/api/auth/signin/spotify", origin), {
+    method: "POST",
+    headers: { cookie },
+    body: new URLSearchParams({ csrfToken, callbackUrl: "/", json: "true" }),
+    redirect: "manual",
+    signal: AbortSignal.timeout(12_000),
+  });
+  assert.equal(start.status, 200, "Spotify sign-in did not start");
+  const { url } = await start.json();
+  const auth = new URL(url);
+  assert.equal(auth.origin + auth.pathname, "https://accounts.spotify.com/authorize");
+  assert.equal(auth.searchParams.get("redirect_uri"), origin + "/api/auth/callback/spotify");
+  assert.equal(auth.searchParams.get("code_challenge_method"), "S256");
+  assert.ok(auth.searchParams.get("state") && auth.searchParams.get("code_challenge") &&
+    auth.searchParams.get("client_id"), "Missing OAuth parameters");
+  assert.ok(!auth.searchParams.has("client_secret"), "Client secret in authorization URL");
+}
+
 async function smoke() {
   const build = await loginBuild(deployment);
   const origin = mode === "--deployment-only" ? deployment : publicOrigin;
@@ -52,6 +76,7 @@ async function smoke() {
   const providers = await get(origin, "/api/auth/providers");
   assert.equal(providers.status, 200);
   assert.equal((await providers.json()).spotify?.id, "spotify", "Spotify provider unavailable");
+  await checkSpotifySignIn(origin);
   console.log(JSON.stringify({ revision, build, origin, result: "passed" }));
 }
 
