@@ -3,33 +3,32 @@ on:
   deployment_status:
   workflow_dispatch:
 
-permissions:
-  contents: read
-  deployments: read
+permissions: {}
 
 jobs:
-  smoke:
+  release:
     if: >-
-      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
       (github.event.deployment_status.state == 'success' &&
        github.event.deployment.environment == 'Production' &&
+       github.event.deployment.creator.login == 'vercel[bot]' &&
        github.event.deployment_status.creator.login == 'vercel[bot]')
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 2
+    permissions:
+      deployments: read
+      statuses: write
+    outputs:
+      id: ${{ steps.select.outputs.id }}
+      sha: ${{ steps.select.outputs.sha }}
+      url: ${{ steps.select.outputs.url }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.event.deployment.sha || github.sha }}
-          persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version-file: .nvmrc
-      - name: Verify the public release against its Vercel deployment
+      - name: Identify deployment and mark its smoke pending
+        id: select
         env:
           GH_TOKEN: ${{ github.token }}
           EXPECTED_REVISION: ${{ github.event.deployment.sha || github.sha }}
           EVENT_DEPLOYMENT: ${{ github.event.deployment.id }}
-        shell: bash
         run: |
           set -euo pipefail
           id="$EVENT_DEPLOYMENT"
@@ -39,29 +38,55 @@ jobs:
           [[ "$id" =~ ^[0-9]+$ ]]
           deployment=$(gh api "repos/$GITHUB_REPOSITORY/deployments/$id")
           sha=$(jq -er 'select(.environment == "Production" and .creator.login == "vercel[bot]") | .sha' <<< "$deployment")
-          if [[ "$sha" != "$EXPECTED_REVISION" ]]; then
-            echo "::error::Deployment revision $sha differs from expected revision $EXPECTED_REVISION"
-            exit 1
-          fi
+          [[ "$sha" =~ ^[a-f0-9]{40}$ && "$sha" == "$EXPECTED_REVISION" ]]
           url=$(gh api "repos/$GITHUB_REPOSITORY/deployments/$id/statuses?per_page=1" |
             jq -er '.[0] | select(.state == "success" and .creator.login == "vercel[bot]") | .environment_url')
-          node scripts/production-smoke.ts "$url" "$sha" | tee -a "$GITHUB_STEP_SUMMARY"
+          [[ "$url" =~ ^https://spotify-clone-ycbq-[a-z0-9]+-perrysmithmoss-projects\.vercel\.app$ ]]
+          gh api --method POST "repos/$GITHUB_REPOSITORY/statuses/$sha" \
+            -f context="maintenance/production-smoke/$id" -f state=pending \
+            -f description="Verifying Vercel production deployment $id" \
+            -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          printf 'id=%s\nsha=%s\nurl=%s\n' "$id" "$sha" "$url" >> "$GITHUB_OUTPUT"
+
+  smoke:
+    needs: release
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.release.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .nvmrc
+      - name: Verify the public release against its Vercel deployment
+        env:
+          DEPLOYMENT: ${{ needs.release.outputs.url }}
+          REVISION: ${{ needs.release.outputs.sha }}
+        run: node scripts/production-smoke.ts "$DEPLOYMENT" "$REVISION" | tee -a "$GITHUB_STEP_SUMMARY"
+        shell: bash
 
   report:
-    needs: smoke
-    if: ${{ always() && (needs.smoke.result == 'success' || needs.smoke.result == 'failure') }}
+    needs: [release, smoke]
+    if: ${{ always() && needs.release.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 2
     permissions:
       statuses: write
     steps:
-      - name: Record the executed smoke result on the release commit
+      - name: Record the result for this deployment
         env:
           GH_TOKEN: ${{ github.token }}
-          REVISION: ${{ github.event.deployment.sha || github.sha }}
+          DEPLOYMENT_ID: ${{ needs.release.outputs.id }}
+          REVISION: ${{ needs.release.outputs.sha }}
           RESULT: ${{ needs.smoke.result }}
         run: |
+          state=failure
+          if [[ "$RESULT" == success ]]; then state=success; fi
           gh api --method POST "repos/$GITHUB_REPOSITORY/statuses/$REVISION" \
-            -f context='maintenance/production-smoke' -f state="$RESULT" \
+            -f context="maintenance/production-smoke/$DEPLOYMENT_ID" -f state="$state" \
             -f description="Public release smoke: $RESULT" \
             -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
