@@ -21,7 +21,7 @@ async function loginBuild(origin: string) {
   assert.equal(response.headers.get("x-app-revision"), revision, "Login serves a different Git revision");
   const html = await response.text();
   const buttons = html.match(/<button\b[^>]*>[\s\S]*?<\/button>/gi) ?? [];
-  assert.ok(buttons.some(button => button.replace(/<[^>]*>/g, "").trim() === "Continue with Spotify"), "Login button missing");
+  assert.ok(buttons.some(button => /Continue with (?:<!-- -->)?Spotify<\/button>$/i.test(button)), "Login button missing");
   const data = html.match(/<script\b[^>]*\bid="__NEXT_DATA__"[^>]*>([\s\S]*?)<\/script>/);
   assert.ok(data, "Next.js page data missing");
   const { buildId } = JSON.parse(data[1]) as { buildId?: string };
