@@ -8,6 +8,10 @@ const revision = "a".repeat(40);
 const state = "__Secure-next-auth.state";
 const verifier = "__Secure-next-auth.pkce.code_verifier";
 
+const attributes = "Path=/; HttpOnly; Secure; SameSite=Lax";
+const stateCookie = state + "=a; " + attributes;
+const verifierCookie = verifier + "=b; " + attributes;
+
 function fixture(t: TestContext, options: { switchAlias?: boolean; cookies?: string[]; preview?: boolean } = {}) {
   const calls: string[] = [];
   let publicLogins = 0;
@@ -34,7 +38,7 @@ function fixture(t: TestContext, options: { switchAlias?: boolean; cookies?: str
       case "/api/auth/signin/spotify": {
         const query = new URLSearchParams({ redirect_uri: callbackOrigin + "/api/auth/callback/spotify", code_challenge_method: "S256", code_challenge: "challenge", state: "state", client_id: "fixture" });
         const response = Response.json({ url: "https://accounts.spotify.com/authorize?" + query });
-        for (const cookie of options.cookies ?? [state + "=a; Secure", verifier + "=b; Secure"]) {
+        for (const cookie of options.cookies ?? [stateCookie, verifierCookie]) {
           response.headers.append("Set-Cookie", cookie);
         }
         return response;
@@ -65,15 +69,29 @@ test("rejects an alias switch to a different build of the same commit", async t 
 
 for (const missing of [state, verifier]) {
   test(`rejects a sign-in handoff missing ${missing}`, async t => {
-    fixture(t, { cookies: [`${missing === state ? verifier : state}=present; Secure`] });
-    await assert.rejects(verifyDeployment(deployment, revision), { message: "Missing OAuth cookie " + missing });
+    fixture(t, { cookies: [missing === state ? verifierCookie : stateCookie] });
+    await assert.rejects(verifyDeployment(deployment, revision), { message: "Missing or ambiguous OAuth cookie " + missing });
   });
 }
 
 test("rejects a deleted verifier cookie", async t => {
-  fixture(t, { cookies: [state + "=a; Secure", verifier + "=b; Secure; Max-Age=0"] });
+  fixture(t, { cookies: [stateCookie, verifierCookie + "; Max-Age=0"] });
   await assert.rejects(verifyDeployment(deployment, revision), /Expired OAuth cookie/);
 });
+
+for (const [description, cookie, error] of [
+  ["wrong path", verifierCookie.replace("Path=/", "Path=/api/auth/signin"), /callback path/],
+  ["missing path", verifierCookie.replace("Path=/; ", ""), /callback path/],
+  ["wrong domain", verifierCookie + "; Domain=vercel.app", /cookie domain/],
+  ["strict same-site", verifierCookie.replace("SameSite=Lax", "SameSite=Strict"), /cross-site callback/],
+  ["missing HttpOnly", verifierCookie.replace("HttpOnly; ", ""), /Secure and HttpOnly/],
+  ["missing Secure", verifierCookie.replace("Secure; SameSite", "SameSite"), /Secure and HttpOnly/],
+] as const) {
+  test(`rejects an OAuth cookie with ${description}`, async t => {
+    fixture(t, { cookies: [stateCookie, cookie] });
+    await assert.rejects(verifyDeployment(deployment, revision), error);
+  });
+}
 
 test("preview mode probes only the immutable preview and expects its callback", async t => {
   const calls = fixture(t, { preview: true });

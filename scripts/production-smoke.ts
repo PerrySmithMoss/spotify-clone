@@ -25,6 +25,37 @@ async function loginBuild(origin: string, revision: string) {
   return buildId;
 }
 
+const callbackPath = "/api/auth/callback/spotify";
+
+function assertCallbackCookie(headers: Headers, name: string, origin: string) {
+  const cookies = headers.getSetCookie().filter(line => line.startsWith(name + "="));
+  assert.ok(cookies.length === 1, `Missing or ambiguous OAuth cookie ${name}`);
+  const [pair, ...parts] = cookies[0].split(";").map(part => part.trim());
+  assert.ok(pair.slice(name.length + 1), `Empty OAuth cookie ${name}`);
+  const attributes = new Map<string, string>();
+  for (const part of parts) {
+    const [attribute, ...value] = part.split("=");
+    attributes.set(attribute.toLowerCase(), value.join("="));
+  }
+  assert.ok(attributes.has("secure") && attributes.has("httponly"), `OAuth cookie ${name} must be Secure and HttpOnly`);
+  const sameSite = attributes.get("samesite")?.toLowerCase() ?? "lax";
+  assert.ok(sameSite === "lax" || sameSite === "none", `OAuth cookie ${name} excludes the cross-site callback`);
+  // Each allowed Vercel host is a separate site. A parent vercel.app cookie is rejected by browsers.
+  const cookieDomain = attributes.get("domain");
+  if (cookieDomain !== undefined) {
+    const domain = cookieDomain.replace(/^\./, "").toLowerCase();
+    assert.equal(domain, new URL(origin).hostname, `Invalid OAuth cookie domain for ${name}`);
+  }
+  // Without Path, the sign-in request defaults to /api/auth/signin, outside the callback path.
+  const path = attributes.get("path");
+  assert.ok(path?.startsWith("/") && (callbackPath === path ||
+    callbackPath.startsWith(path.endsWith("/") ? path : path + "/")), `OAuth cookie ${name} excludes the callback path`);
+  const maxAge = attributes.get("max-age");
+  const expires = attributes.get("expires");
+  assert.ok(maxAge !== undefined ? /^\d+$/.test(maxAge) && Number(maxAge) > 0 :
+    expires === undefined || Date.parse(expires) > Date.now(), `Expired OAuth cookie ${name}`);
+}
+
 async function checkSpotifySignIn(origin: string, callbackOrigin: string) {
   const csrf = await get(origin, "/api/auth/csrf");
   assert.equal(csrf.status, 200);
@@ -40,19 +71,12 @@ async function checkSpotifySignIn(origin: string, callbackOrigin: string) {
   });
   assert.equal(start.status, 200, "Spotify sign-in did not start");
   for (const name of ["__Secure-next-auth.state", "__Secure-next-auth.pkce.code_verifier"]) {
-    const header = start.headers.getSetCookie().find(line => line.startsWith(name + "="));
-    const [pair, ...attributes] = (header ?? "").split(";").map(part => part.trim());
-    assert.ok(pair.slice(name.length + 1), `Missing OAuth cookie ${name}`);
-    const flags = attributes.map(attribute => attribute.toLowerCase());
-    assert.ok(flags.includes("secure"), `Missing Secure flag on ${name}`);
-    const maxAge = flags.find(flag => flag.startsWith("max-age="));
-    const expires = flags.find(flag => flag.startsWith("expires="));
-    assert.ok(maxAge ? Number(maxAge.slice(8)) > 0 : !expires || Date.parse(expires.slice(8)) > Date.now(), `Expired OAuth cookie ${name}`);
+    assertCallbackCookie(start.headers, name, origin);
   }
   const { url } = await start.json();
   const auth = new URL(url);
   assert.equal(auth.origin + auth.pathname, "https://accounts.spotify.com/authorize");
-  assert.equal(auth.searchParams.get("redirect_uri"), callbackOrigin + "/api/auth/callback/spotify");
+  assert.equal(auth.searchParams.get("redirect_uri"), callbackOrigin + callbackPath);
   assert.equal(auth.searchParams.get("code_challenge_method"), "S256");
   assert.ok(auth.searchParams.get("state") && auth.searchParams.get("code_challenge") &&
     auth.searchParams.get("client_id"), "Missing OAuth parameters");
