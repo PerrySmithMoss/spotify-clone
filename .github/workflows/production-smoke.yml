@@ -66,7 +66,7 @@ jobs:
         env:
           DEPLOYMENT: ${{ needs.release.outputs.url }}
           REVISION: ${{ needs.release.outputs.sha }}
-        run: node scripts/production-smoke.ts "$DEPLOYMENT" "$REVISION" | tee -a "$GITHUB_STEP_SUMMARY"
+        run: node scripts/production-smoke.ts "$DEPLOYMENT" "$REVISION"
         shell: bash
 
   report:
