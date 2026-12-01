@@ -1,5 +1,12 @@
 name: Production smoke email
 on:
+  workflow_dispatch:
+    inputs:
+      send_test:
+        description: Send one test email to the configured operator inbox
+        required: true
+        default: false
+        type: boolean
   workflow_run:
     workflows: [Production smoke]
     branches: [main]
@@ -10,16 +17,25 @@ permissions: {}
 jobs:
   notify:
     if: >-
-      vars.MAINTENANCE_EMAIL_ENABLED == 'true' &&
-      github.event.workflow_run.head_repository.full_name == github.repository &&
-      github.event.workflow_run.path == '.github/workflows/production-smoke.yml' &&
-      (github.event.workflow_run.event == 'deployment_status' || github.event.workflow_run.event == 'workflow_dispatch') &&
-      (github.event.workflow_run.conclusion == 'success' || github.event.workflow_run.conclusion == 'failure')
+      (
+        github.event_name == 'workflow_dispatch' &&
+        github.ref == 'refs/heads/main' &&
+        inputs.send_test
+      ) ||
+      (
+        github.event_name == 'workflow_run' &&
+        vars.MAINTENANCE_EMAIL_ENABLED == 'true' &&
+        github.event.workflow_run.head_repository.full_name == github.repository &&
+        github.event.workflow_run.path == '.github/workflows/production-smoke.yml' &&
+        (github.event.workflow_run.event == 'deployment_status' || github.event.workflow_run.event == 'workflow_dispatch') &&
+        (github.event.workflow_run.conclusion == 'success' || github.event.workflow_run.conclusion == 'failure')
+      )
     runs-on: ubuntu-latest
     timeout-minutes: 8
     environment: maintenance-email
     permissions:
       actions: read
+      checks: read
       deployments: read
       statuses: read
     steps:
@@ -36,6 +52,7 @@ jobs:
       - name: Deliver production smoke email
         run: node scripts/hosted-smoke-email.ts
         env:
+          MAINTENANCE_SEND_TEST: ${{ inputs.send_test }}
           GH_TOKEN: ${{ github.token }}
           SMOKE_RUN_ID: ${{ github.event.workflow_run.id }}
           SMOKE_RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
