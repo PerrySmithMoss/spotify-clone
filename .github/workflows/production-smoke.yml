@@ -1,0 +1,97 @@
+name: Production smoke
+on:
+  deployment_status:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  release:
+    if: >-
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
+      (github.event.deployment_status.state == 'success' &&
+       github.event.deployment.environment == 'Production' &&
+       github.event.deployment.creator.login == 'vercel[bot]' &&
+       github.event.deployment_status.creator.login == 'vercel[bot]')
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions:
+      deployments: read
+      statuses: write
+    outputs:
+      context: ${{ steps.select.outputs.context }}
+      sha: ${{ steps.select.outputs.sha }}
+      url: ${{ steps.select.outputs.url }}
+    steps:
+      - name: Identify deployment and mark its smoke pending
+        id: select
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED_REVISION: ${{ github.event.deployment.sha || github.sha }}
+          EVENT_DEPLOYMENT: ${{ github.event.deployment.id }}
+          EVENT_STATUS: ${{ github.event.deployment_status.id }}
+        run: |
+          set -euo pipefail
+          id="$EVENT_DEPLOYMENT"
+          status_id="$EVENT_STATUS"
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            id=$(gh api "repos/$GITHUB_REPOSITORY/deployments?environment=Production&per_page=1" --jq '.[0].id')
+            [[ "$id" =~ ^[0-9]+$ ]]
+            status_id=$(gh api "repos/$GITHUB_REPOSITORY/deployments/$id/statuses?per_page=1" --jq '.[0].id')
+          fi
+          [[ "$id" =~ ^[0-9]+$ && "$status_id" =~ ^[0-9]+$ ]]
+          deployment=$(gh api "repos/$GITHUB_REPOSITORY/deployments/$id")
+          sha=$(jq -er 'select(.environment == "Production" and .creator.login == "vercel[bot]") | .sha' <<< "$deployment")
+          [[ "$sha" =~ ^[a-f0-9]{40}$ && "$sha" == "$EXPECTED_REVISION" ]]
+          url=$(gh api "repos/$GITHUB_REPOSITORY/deployments/$id/statuses/$status_id" |
+            jq -er --arg id "$status_id" 'select((.id | tostring) == $id and .state == "success" and .environment == "Production" and .creator.login == "vercel[bot]") | .environment_url')
+          [[ "$url" =~ ^https://spotify-clone-ycbq-[a-z0-9]+-perrysmithmoss-projects\.vercel\.app$ ]]
+          context="maintenance/production-smoke/$id/$status_id"
+          gh api --method POST "repos/$GITHUB_REPOSITORY/statuses/$sha" \
+            -f context="$context" -f state=pending \
+            -f description="Verifying Vercel production deployment $id" \
+            -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          printf 'context=%s\nsha=%s\nurl=%s\n' "$context" "$sha" "$url" >> "$GITHUB_OUTPUT"
+
+  smoke:
+    needs: release
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.release.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .nvmrc
+      - name: Verify the public release against its Vercel deployment
+        env:
+          DEPLOYMENT: ${{ needs.release.outputs.url }}
+          REVISION: ${{ needs.release.outputs.sha }}
+        run: node scripts/production-smoke.ts "$DEPLOYMENT" "$REVISION"
+        shell: bash
+
+  report:
+    needs: [release, smoke]
+    if: ${{ always() && needs.release.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions:
+      statuses: write
+    steps:
+      - name: Record the result for this deployment
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CONTEXT: ${{ needs.release.outputs.context }}
+          REVISION: ${{ needs.release.outputs.sha }}
+          RESULT: ${{ needs.smoke.result }}
+        run: |
+          state=failure
+          if [[ "$RESULT" == success ]]; then state=success; fi
+          gh api --method POST "repos/$GITHUB_REPOSITORY/statuses/$REVISION" \
+            -f context="$CONTEXT" -f state="$state" \
+            -f description="Public release smoke: $RESULT" \
+            -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"

@@ -45,3 +45,9 @@ Tests cover login rendering, protected routes, malformed credentials, token refr
 The TypeScript 7 compiler is installed alongside the TypeScript 6 compatibility API using the official alias approach, so Next.js and ESLint can still use the compiler API.
 
 GitHub Actions runs these checks and CodeQL's security and quality queries. Dependabot groups dependency updates into weekly pull requests.
+
+## Production verification
+
+After Vercel deploys, GitHub Actions runs `scripts/production-smoke.ts` against the deployment URL and public site. It checks the Git revision and Next.js build ID and verifies which deployment served every response in the anonymous sign-in journey. It checks that a browser can send the CSRF cookie when starting sign-in and the state and PKCE cookies on Spotify’s callback. The result is recorded under `maintenance/production-smoke/<deployment-id>/<deployment-status-id>`. A Vercel redeploy can reuse the GitHub deployment ID. Its new status ID identifies the new build. Production verification completes when the hosted smoke passes against the public site.
+
+The maintenance job on the Mac waits for verified production and passing PR checks before automatically merging the next eligible type-only dependency patch.
