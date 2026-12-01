@@ -89,8 +89,10 @@ jobs:
           REVISION: ${{ needs.release.outputs.sha }}
           RESULT: ${{ needs.smoke.result }}
         run: |
-          state=failure
-          if [[ "$RESULT" == success ]]; then state=success; fi
+          case "$RESULT" in
+            success|failure) state="$RESULT" ;;
+            *) state=pending ;;
+          esac
           gh api --method POST "repos/$GITHUB_REPOSITORY/statuses/$REVISION" \
             -f context="$CONTEXT" -f state="$state" \
             -f description="Public release smoke: $RESULT" \
