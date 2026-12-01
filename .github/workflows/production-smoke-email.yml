@@ -49,6 +49,7 @@ jobs:
         with:
           node-version: '26.13.0'
           package-manager-cache: false
+      - run: npm ci --omit=dev --ignore-scripts --no-audit --no-fund
       - name: Deliver production smoke email
         run: node scripts/hosted-smoke-email.ts
         env:
