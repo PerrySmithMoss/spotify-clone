@@ -10,6 +10,17 @@ const revision = "a".repeat(40);
 const origin = "https://spotify-clone-perrysmithmoss.vercel.app";
 const deployment = "https://spotify-clone-ycbq-fixture-perrysmithmoss-projects.vercel.app";
 
+test("deployment events use one trusted revision for selection, probe and publication", () => {
+  const workflow = readFileSync(
+    new URL("../.github/workflows/production-smoke.yml", import.meta.url),
+    "utf8",
+  );
+  assert.match(workflow, /^  queue: max$/m);
+  assert.match(workflow, /github\.event_name == 'deployment_status' && 'refs\/heads\/main' \|\| github\.workflow_sha/);
+  assert.match(workflow, /probe_code: \$\{\{ steps\.checkout\.outputs\.commit \}\}/);
+  assert.equal(workflow.match(/ref: \$\{\{ needs\.release\.outputs\.probe_code \}\}/g)?.length, 2);
+});
+
 function releaseFixture(t) {
   const dir = mkdtempSync(join(tmpdir(), "spotify-release-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
