@@ -47,15 +47,19 @@ function summary(message) {
 // Existing deployment/manual consumers still read the deployment-scoped status.
 function legacyStatus(release, state) {
   if (env.GITHUB_EVENT_NAME === "schedule") return;
-  execFileSync("gh", ["api", "--method", "POST", root + "/statuses/" + release.sha, "--input", "-"], {
-    input: JSON.stringify({
-      context: `maintenance/production-smoke/${release.deployment}/${release.status}`,
-      state,
-      description: `Public release smoke: ${state}`,
-      target_url: `${env.GITHUB_SERVER_URL}/${env.GITHUB_REPOSITORY}/actions/runs/${env.GITHUB_RUN_ID}`,
-    }),
-    stdio: ["pipe", "ignore", "inherit"],
-  });
+  try {
+    execFileSync("gh", ["api", "--method", "POST", root + "/statuses/" + release.sha, "--input", "-"], {
+      input: JSON.stringify({
+        context: `maintenance/production-smoke/${release.deployment}/${release.status}`,
+        state,
+        description: `Public release smoke: ${state}`,
+        target_url: `${env.GITHUB_SERVER_URL}/${env.GITHUB_REPOSITORY}/actions/runs/${env.GITHUB_RUN_ID}`,
+      }),
+      stdio: ["pipe", "ignore", "pipe"],
+    });
+  } catch {
+    console.warn("Could not update the legacy production smoke status.");
+  }
 }
 
 function select() {
@@ -65,14 +69,17 @@ function select() {
     return;
   }
   if (env.GITHUB_EVENT_NAME === "deployment_status") {
-    const main = api("git/ref/heads/main").object.sha;
     if (
       String(release.deployment) !== env.EVENT_DEPLOYMENT ||
       String(release.status) !== env.EVENT_STATUS ||
-      release.sha !== env.EVENT_REVISION ||
-      release.sha !== main
-    )
+      release.sha !== env.EVENT_REVISION
+    ) return;
+    // The active production revision can still be serving after main advances.
+    const main = api(`compare/${release.sha}...main?per_page=1`);
+    if (!["identical", "ahead"].includes(main.status) || main.merge_base_commit?.sha !== release.sha) {
+      summary("Skipped. The deployment revision is outside the default branch history.");
       return;
+    }
   }
   legacyStatus(release, "pending");
   for (const [key, value] of Object.entries(release))
@@ -101,6 +108,13 @@ function report() {
     summary("Skipped. The production deployment changed during the probe.");
     return;
   }
+
+  const started = Date.parse(env.PROBE_STARTED);
+  const completed = Date.parse(env.PROBE_COMPLETED);
+  const timestamp = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/;
+  if (!timestamp.test(env.PROBE_STARTED) || !timestamp.test(env.PROBE_COMPLETED) ||
+    !Number.isFinite(started) || !Number.isFinite(completed) || completed < started)
+    throw Error("Invalid smoke probe timestamps");
 
   // One completed check per observed attempt. GitHub rotates old checks of the same name.
   const name = "Spotify production probe";

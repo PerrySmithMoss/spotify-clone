@@ -24,7 +24,13 @@ fs.appendFileSync(process.env.FIXTURE_LOG, JSON.stringify({
 }) + "\\n");
 const release = JSON.parse(process.env.FIXTURE_RELEASE);
 if (process.env.FIXTURE_API_ERROR) process.exit(1);
-if (endpoint.endsWith("git/ref/heads/main")) console.log(JSON.stringify({object: {sha: "b".repeat(40)}}));
+if (endpoint.includes("/compare/")) console.log(JSON.stringify({
+  status: process.env.FIXTURE_COMPARISON || "ahead", merge_base_commit: {sha: release.deployment.sha},
+}));
+else if (process.env.FIXTURE_LEGACY_ERROR && args[3]?.includes("/statuses/")) {
+  console.error("Private provider error");
+  process.exit(1);
+}
 else if (endpoint.includes("/statuses?")) console.log(JSON.stringify([release.status]));
 else if (endpoint.includes("/deployments?")) console.log(JSON.stringify([release.deployment]));
 else if (args[1] !== "--method" || args[2] !== "POST" || !(args[3].endsWith("/check-runs") || args[3].includes("/statuses/"))) process.exit(1);
@@ -109,14 +115,6 @@ test("scheduled and manual probes select the active release after main advances"
   assert.equal(legacy.result.status, 0, legacy.result.stderr);
   assert.equal(legacy.calls.at(-1).body.context, "maintenance/production-smoke/101/202");
   assert.equal(legacy.calls.at(-1).body.state, "success");
-  const delayed = run("select", {
-    GITHUB_EVENT_NAME: "deployment_status",
-    EVENT_DEPLOYMENT: "101",
-    EVENT_STATUS: "202",
-    EVENT_REVISION: revision,
-  });
-  assert.equal(delayed.output, "");
-  assert.ok(delayed.calls.at(-1).args[1].endsWith("/git/ref/heads/main"));
   release.status.state = "pending";
   const pending = run("select");
   assert.equal(pending.output, "");
@@ -125,6 +123,36 @@ test("scheduled and manual probes select the active release after main advances"
     /No current successful Vercel production deployment/,
   );
   assert.equal(run("select", { FIXTURE_API_ERROR: "yes" }).result.status, 1);
+});
+
+test("deployment events probe an active main ancestor and skip superseded or unrelated revisions", (t) => {
+  const { run } = releaseFixture(t);
+  const event = {
+    GITHUB_EVENT_NAME: "deployment_status",
+    EVENT_DEPLOYMENT: "101",
+    EVENT_STATUS: "202",
+    EVENT_REVISION: revision,
+  };
+  const current = run("select", event);
+  assert.equal(current.result.status, 0, current.result.stderr);
+  assert.match(current.output, new RegExp("sha=" + revision));
+  assert.ok(current.calls.some(({ args }) => args[1].endsWith(`/compare/${revision}...main?per_page=1`)));
+  assert.equal(current.calls.at(-1).body.state, "pending");
+
+  for (const changed of [{ EVENT_STATUS: "203" }, { FIXTURE_COMPARISON: "diverged" }]) {
+    const skipped = run("select", { ...event, ...changed });
+    assert.equal(skipped.output, "");
+    assert.ok(!skipped.calls.some(({ body }) => body));
+  }
+});
+
+test("a rejected legacy status leaves named evidence published", (t) => {
+  const { run } = releaseFixture(t);
+  const report = run("report", { GITHUB_EVENT_NAME: "deployment_status", FIXTURE_LEGACY_ERROR: "yes" });
+  assert.equal(report.result.status, 0, report.result.stderr);
+  assert.match(report.result.stderr, /Could not update the legacy/);
+  assert.doesNotMatch(report.result.stderr, /Private provider error/);
+  assert.ok(report.calls.some(({ args, body }) => args[3]?.endsWith("/check-runs") && body.conclusion === "success"));
 });
 
 test("the report binds each finished probe to the deployment and workflow attempt", (t) => {
@@ -163,6 +191,9 @@ test("skipped, interrupted, inherited and superseded probes publish no evidence"
     assert.equal(report.result.status, 0);
     assert.deepEqual(report.calls, []);
   }
+  const invalidTime = run("report", { PROBE_COMPLETED: "2026-12-09T10:00:00Z" });
+  assert.equal(invalidTime.result.status, 1);
+  assert.ok(!invalidTime.calls.some(({ body }) => body));
   release.status.id++;
   const report = run("report");
   assert.equal(report.result.status, 0, report.result.stderr);
