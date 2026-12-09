@@ -21,5 +21,6 @@ jobs:
       - run: yarn install --frozen-lockfile --non-interactive
       - run: yarn audit
       - run: yarn verify
+      - run: node --test scripts/production-release.test.mjs
       - run: yarn playwright install --with-deps chromium
       - run: yarn test:e2e

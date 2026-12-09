@@ -1,14 +1,21 @@
 name: Production smoke
+
 on:
   deployment_status:
   workflow_dispatch:
+  schedule:
+    - cron: "33 * * * *"
+
+concurrency:
+  group: spotify-smoke-${{ github.event_name }}-${{ github.event.deployment.environment || 'Production' }}-${{ github.event.deployment_status.state || 'success' }}
+  cancel-in-progress: false
 
 permissions: {}
 
 jobs:
   release:
     if: >-
-      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
+      ((github.event_name == 'workflow_dispatch' || github.event_name == 'schedule') && github.ref == 'refs/heads/main') ||
       (github.event.deployment_status.state == 'success' &&
        github.event.deployment.environment == 'Production' &&
        github.event.deployment.creator.login == 'vercel[bot]' &&
@@ -16,47 +23,40 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 2
     permissions:
+      contents: read
       deployments: read
       statuses: write
     outputs:
-      context: ${{ steps.select.outputs.context }}
+      deployment: ${{ steps.select.outputs.deployment }}
+      status: ${{ steps.select.outputs.status }}
       sha: ${{ steps.select.outputs.sha }}
       url: ${{ steps.select.outputs.url }}
     steps:
-      - name: Identify deployment and mark its smoke pending
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+      - name: Identify the active Vercel deployment
         id: select
         env:
           GH_TOKEN: ${{ github.token }}
-          EXPECTED_REVISION: ${{ github.event.deployment.sha || github.sha }}
+          EVENT_REVISION: ${{ github.event.deployment.sha }}
           EVENT_DEPLOYMENT: ${{ github.event.deployment.id }}
           EVENT_STATUS: ${{ github.event.deployment_status.id }}
-        run: |
-          set -euo pipefail
-          id="$EVENT_DEPLOYMENT"
-          status_id="$EVENT_STATUS"
-          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
-            id=$(gh api "repos/$GITHUB_REPOSITORY/deployments?environment=Production&per_page=1" --jq '.[0].id')
-            [[ "$id" =~ ^[0-9]+$ ]]
-            status_id=$(gh api "repos/$GITHUB_REPOSITORY/deployments/$id/statuses?per_page=1" --jq '.[0].id')
-          fi
-          [[ "$id" =~ ^[0-9]+$ && "$status_id" =~ ^[0-9]+$ ]]
-          deployment=$(gh api "repos/$GITHUB_REPOSITORY/deployments/$id")
-          sha=$(jq -er 'select(.environment == "Production" and .creator.login == "vercel[bot]") | .sha' <<< "$deployment")
-          [[ "$sha" =~ ^[a-f0-9]{40}$ && "$sha" == "$EXPECTED_REVISION" ]]
-          url=$(gh api "repos/$GITHUB_REPOSITORY/deployments/$id/statuses/$status_id" |
-            jq -er --arg id "$status_id" 'select((.id | tostring) == $id and .state == "success" and .environment == "Production" and .creator.login == "vercel[bot]") | .environment_url')
-          [[ "$url" =~ ^https://spotify-clone-ycbq-[a-z0-9]+-perrysmithmoss-projects\.vercel\.app$ ]]
-          context="maintenance/production-smoke/$id/$status_id"
-          gh api --method POST "repos/$GITHUB_REPOSITORY/statuses/$sha" \
-            -f context="$context" -f state=pending \
-            -f description="Verifying Vercel production deployment $id" \
-            -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
-          printf 'context=%s\nsha=%s\nurl=%s\n' "$context" "$sha" "$url" >> "$GITHUB_OUTPUT"
+        run: node scripts/production-release.mjs select
 
   smoke:
     needs: release
+    if: needs.release.outputs.sha != ''
     outputs:
       probe: ${{ steps.probe.outcome }}
+      attempt: ${{ steps.probe.outputs.attempt }}
+      started: ${{ steps.probe.outputs.started }}
+      completed: ${{ steps.probe.outputs.completed }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -64,40 +64,56 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.release.outputs.sha }}
+          ref: ${{ github.workflow_sha }}
           persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version-file: .nvmrc
+          package-manager-cache: false
       - name: Verify the public release against its Vercel deployment
         id: probe
         env:
           DEPLOYMENT: ${{ needs.release.outputs.url }}
           REVISION: ${{ needs.release.outputs.sha }}
-        run: node scripts/production-smoke.ts "$DEPLOYMENT" "$REVISION"
-        shell: bash
+        run: |
+          printf 'attempt=%s\nstarted=%s\n' "$GITHUB_RUN_ATTEMPT" "$(date -u +%FT%TZ)" >> "$GITHUB_OUTPUT"
+          result=0
+          node scripts/production-smoke.ts "$DEPLOYMENT" "$REVISION" || result=$?
+          printf 'completed=%s\n' "$(date -u +%FT%TZ)" >> "$GITHUB_OUTPUT"
+          exit "$result"
 
   report:
     needs: [release, smoke]
-    if: ${{ always() && needs.release.result == 'success' }}
+    if: always() && needs.release.result == 'success' && needs.release.outputs.sha != ''
     runs-on: ubuntu-latest
     timeout-minutes: 2
     permissions:
+      contents: read
+      deployments: read
       statuses: write
+      checks: write
     steps:
-      - name: Record the result for this deployment
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+      - name: >-
+          Record production ${{ needs.release.outputs.deployment }}/${{ needs.release.outputs.status }}
+          at ${{ needs.release.outputs.sha }}
+          from ${{ needs.smoke.outputs.started }} to ${{ needs.smoke.outputs.completed }}
         env:
           GH_TOKEN: ${{ github.token }}
-          CONTEXT: ${{ needs.release.outputs.context }}
+          DEPLOYMENT_ID: ${{ needs.release.outputs.deployment }}
+          STATUS_ID: ${{ needs.release.outputs.status }}
           REVISION: ${{ needs.release.outputs.sha }}
+          DEPLOYMENT_URL: ${{ needs.release.outputs.url }}
           JOB: ${{ needs.smoke.result }}
           PROBE: ${{ needs.smoke.outputs.probe }}
-        run: |
-          case "$JOB/$PROBE" in
-            success/success|failure/failure) state="$PROBE" ;;
-            *) state=pending ;;
-          esac
-          gh api --method POST "repos/$GITHUB_REPOSITORY/statuses/$REVISION" \
-            -f context="$CONTEXT" -f state="$state" \
-            -f description="Public release smoke: $state" \
-            -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          PROBE_ATTEMPT: ${{ needs.smoke.outputs.attempt }}
+          PROBE_STARTED: ${{ needs.smoke.outputs.started }}
+          PROBE_COMPLETED: ${{ needs.smoke.outputs.completed }}
+        run: node scripts/production-release.mjs report
